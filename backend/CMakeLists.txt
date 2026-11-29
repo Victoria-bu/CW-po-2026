@@ -12,6 +12,7 @@ add_executable(search_server
     src/WebSocketApi.cpp
     src/SearchServer.cpp
     src/InvertedIndex.cpp
+    src/HashTable.cpp
     src/ThreadPool.cpp
     src/DataLoader.cpp
     src/OllamaClient.cpp
@@ -20,4 +21,3 @@ target_link_libraries(search_server PRIVATE Threads::Threads)
 
 add_executable(search src/cli.cpp)
 target_link_libraries(search PRIVATE Threads::Threads)
-

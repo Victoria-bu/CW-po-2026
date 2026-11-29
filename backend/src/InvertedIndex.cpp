@@ -5,149 +5,226 @@
 #include <functional>
 #include <mutex>
 #include <set>
+#include <unordered_map>
+
 
 void IndexShard::AddTerm(const std::string& term, int docId, int count) {
-  std::unique_lock<std::shared_mutex> lock(mutex);
-  terms[term].push_back({docId, count});
+    std::unique_lock<std::shared_mutex> lock(mutex);
+    terms.Add(term, docId, count);
 }
 
 std::vector<Posting> IndexShard::GetPostings(const std::string& term) const {
-  std::shared_lock<std::shared_mutex> lock(mutex);
-  auto found = terms.find(term);
-  if (found == terms.end()) return {};
-  return found->second;  // копія, щоб читати її вже без блокування
+    std::shared_lock<std::shared_mutex> lock(mutex);
+    return terms.Get(term);
 }
 
 void IndexShard::Clear() {
-  std::unique_lock<std::shared_mutex> lock(mutex);
-  terms.clear();
+    std::unique_lock<std::shared_mutex> lock(mutex);
+    terms.Clear();
 }
+
 
 std::vector<std::string> InvertedIndex::Tokenize(const std::string& text) {
-  std::vector<std::string> words;
-  std::string word;
+    std::vector<std::string> words;
+    std::string word;
 
-  for (unsigned char c : text) {
-    if (std::isalnum(c)) {
-      word += static_cast<char>(std::tolower(c));
-    } else {
-      if (word.size() > 2) words.push_back(word);
-      word.clear();
+    for (unsigned char c : text) {
+        if (std::isalnum(c)) {
+            word += static_cast<char>(std::tolower(c));
+        } else {
+            if (word.size() > 2) {
+                words.push_back(word);
+            }
+            word.clear();
+        }
     }
-  }
 
-  if (word.size() > 2) words.push_back(word);
-  return words;
+    if (word.size() > 2) {
+        words.push_back(word);
+    }
+
+    return words;
 }
 
-// Беремо перші 200 байтів тексту для фрагмента
+
 static std::string MakePreview(const std::string& text) {
-  if (text.size() <= 200) return text;
+    if (text.size() <= 200) {
+        return text;
+    }
 
-  std::size_t length = 200;
-  while (length > 0 &&
-         (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80) {
-    --length;
-  }
-  return text.substr(0, length);
+    std::size_t length = 200;
+
+    while (length > 0 &&
+           (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80) {
+        --length;
+    }
+
+    return text.substr(0, length);
 }
+
 
 std::size_t InvertedIndex::ShardIndex(const std::string& term) {
-  return std::hash<std::string>{}(term) % kShardCount;
+    std::size_t hash = std::hash<std::string>{}(term);
+    std::size_t index = hash % kShardCount;
+
+    return index;
 }
+
 
 void InvertedIndex::AddDocument(const Document& doc) {
-  std::shared_lock<std::shared_mutex> indexLock(indexMutex);
+    if (doc.id < 0) {
+        return;
+    }
 
-  std::unordered_map<std::string, int> counts;
-  for (const std::string& word : Tokenize(doc.text)) {
-    ++counts[word];
-  }
+    std::shared_lock<std::shared_mutex> indexLock(indexMutex);
 
-  for (const auto& entry : counts) {
-    shards[ShardIndex(entry.first)].AddTerm(entry.first, doc.id, entry.second);
-  }
+    // Підраховуємо кількість входжень кожного слова
+    std::unordered_map<std::string, int> counts;
 
-  // Документ стає доступним для пошуку після додавання всіх слів.
-  std::unique_lock<std::shared_mutex> docsLock(docsMutex);
-  docs[doc.id] = {doc.filename, MakePreview(doc.text)};
+    std::vector<std::string> words = Tokenize(doc.text);
+
+    for (const std::string& word : words) {
+        counts[word]++;
+    }
+
+    // Додаємо слова до відповідних частин індексу
+    for (const auto& entry : counts) {
+        const std::string& word = entry.first;
+        int count = entry.second;
+
+        std::size_t index = ShardIndex(word);
+
+        shards[index].AddTerm(word, doc.id, count);
+    }
+
+    std::unique_lock<std::shared_mutex> docsLock(docsMutex);
+
+    std::size_t docId = static_cast<std::size_t>(doc.id);
+
+    if (docId >= docs.size()) {
+        docs.resize(docId + 1);
+    }
+
+    DocInfo& info = docs[docId];
+
+    if (!info.exists) {
+        docsCount++;
+    }
+
+    info.filename = doc.filename;
+    info.snippet = MakePreview(doc.text);
+    info.exists = true;
 }
 
-struct Match { 
-  int docId = 0;
-  int matchedWords = 0;  // скільки різних слів запиту є в документі
-  int totalCount = 0;    // скільки разів усі ці слова зустрілись в документі
+
+struct Match {
+    int docId = 0;
+    int matchedWords = 0;
+    int totalCount = 0;
 };
 
 
 static bool IsBetter(const Match& a, const Match& b) {
-  if (a.matchedWords != b.matchedWords) {
-    return a.matchedWords > b.matchedWords;
-  }
-  if (a.totalCount != b.totalCount) {
-    return a.totalCount > b.totalCount;
-  }
-  return a.docId < b.docId;
+    if (a.matchedWords != b.matchedWords) {
+        return a.matchedWords > b.matchedWords;
+    }
+
+    if (a.totalCount != b.totalCount) {
+        return a.totalCount > b.totalCount;
+    }
+
+    return a.docId < b.docId;
 }
 
+
 std::vector<SearchResult> InvertedIndex::Search(
-  const std::vector<std::string>& words) const {
+    const std::vector<std::string>& words) const {
+
     std::shared_lock<std::shared_mutex> indexLock(indexMutex);
     std::shared_lock<std::shared_mutex> docsLock(docsMutex);
 
-    std::set<std::string> uniqueWords(words.begin(), words.end());
+    // Прибираємо повторення слів у запиті
+    std::set<std::string> uniqueWords;
+
+    for (const std::string& word : words) {
+        uniqueWords.insert(word);
+    }
+
     std::unordered_map<int, Match> matches;
 
     for (const std::string& word : uniqueWords) {
-      const auto postings = shards[ShardIndex(word)].GetPostings(word);
+        std::size_t index = ShardIndex(word);
 
-      for (const Posting& posting : postings) {
-        if (docs.find(posting.docId) == docs.end()) {
-          continue;
+        std::vector<Posting> postings = shards[index].GetPostings(word);
+
+        for (const Posting& posting : postings) {
+            int docId = posting.docId;
+
+            if (docId < 0) {
+                continue;
+            }
+
+            std::size_t position = static_cast<std::size_t>(docId);
+
+            if (position >= docs.size()) {
+                continue;
+            }
+
+            if (!docs[position].exists) {
+                continue;
+            }
+
+            Match& match = matches[docId];
+
+            match.docId = docId;
+            match.matchedWords++;
+            match.totalCount += posting.count;
         }
-
-        Match& match = matches[posting.docId];
-        match.docId = posting.docId;
-        ++match.matchedWords;
-        match.totalCount += posting.count;
-      }
     }
 
     std::vector<Match> sorted;
 
     for (const auto& entry : matches) {
-      sorted.push_back(entry.second);
+        sorted.push_back(entry.second);
     }
 
     std::sort(sorted.begin(), sorted.end(), IsBetter);
 
     std::vector<SearchResult> results;
+    results.reserve(sorted.size());
 
     for (const Match& match : sorted) {
-      const DocInfo& info = docs.at(match.docId);
+        const DocInfo& info = docs[match.docId];
 
-      SearchResult result;
-      result.docId = info.filename;
-      result.score = static_cast<double>(match.matchedWords);
-      result.snippet = info.snippet;
+        SearchResult result;
 
-      results.push_back(result);
+        result.docId = info.filename;
+        result.score = match.matchedWords;
+        result.snippet = info.snippet;
+
+        results.push_back(result);
     }
+
     return results;
 }
 
+
 void InvertedIndex::Clear() {
-  std::unique_lock<std::shared_mutex> indexLock(indexMutex);
+    std::unique_lock<std::shared_mutex> indexLock(indexMutex);
 
-  for (IndexShard& shard : shards) {
-    shard.Clear();
-  }
+    for (IndexShard& shard : shards) {
+        shard.Clear();
+    }
 
-  std::unique_lock<std::shared_mutex> docsLock(docsMutex);
-  docs.clear();
+    std::unique_lock<std::shared_mutex> docsLock(docsMutex);
+
+    docs.clear();
+    docsCount = 0;
 }
 
+
 int InvertedIndex::DocumentCount() const {
-  std::shared_lock<std::shared_mutex> lock(docsMutex);
-  return static_cast<int>(docs.size());
+    std::shared_lock<std::shared_mutex> lock(docsMutex);
+
+    return docsCount;
 }

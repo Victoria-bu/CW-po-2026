@@ -3,20 +3,15 @@
 #include <array>
 #include <shared_mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
+#include "HashTable.h"
 #include "DataLoader.h"
 
 struct SearchResult {
   std::string docId;
-  double score = 0; 
-  std::string snippet; 
-};
-
-struct Posting {
-  int docId = 0;
-  int count = 0;
+  double score = 0;
+  std::string snippet;
 };
 
 class IndexShard {
@@ -26,7 +21,7 @@ class IndexShard {
   void Clear();
 
  private:
-  std::unordered_map<std::string, std::vector<Posting>> terms;
+  HashTable terms;
   mutable std::shared_mutex mutex;
 };
 
@@ -41,16 +36,17 @@ class InvertedIndex {
 
  private:
   static constexpr std::size_t kShardCount = 64;
-
   static std::size_t ShardIndex(const std::string& term);
 
   struct DocInfo {
     std::string filename;
     std::string snippet;
+    bool exists = false;
   };
 
   std::array<IndexShard, kShardCount> shards;
-  std::unordered_map<int, DocInfo> docs;
+  std::vector<DocInfo> docs;
+  int docsCount = 0;
 
   mutable std::shared_mutex docsMutex;
   mutable std::shared_mutex indexMutex;
