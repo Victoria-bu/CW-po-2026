@@ -3,6 +3,7 @@ data_10000/
 .vscode/
 build/
 .DS_Store
-
+.threadline-test-build/
+results/old/
 __pycache__/
 *.pyc
